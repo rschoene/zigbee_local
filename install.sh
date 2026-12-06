@@ -156,6 +156,14 @@ if [[ -n "${SUDO_USER_NAME}" ]]; then
     echo "    Added '${SUDO_USER_NAME}' to group '${SERVICE_USER}' for DB access"
 fi
 
+# The website's Control view talks to the daemon over data/daemon.sock
+# (mode 0660), so the web server user needs to be in the same group.
+if id -u www-data >/dev/null 2>&1; then
+    usermod -aG "${SERVICE_USER}" www-data
+    echo "    Added 'www-data' to group '${SERVICE_USER}' (website Control view)"
+    echo "    Restart your web server / PHP-FPM for this to take effect."
+fi
+
 # ------------------------------------------------------------------ #
 # 5. ensure config exists (use shipped config.yaml as-is)
 # ------------------------------------------------------------------ #

@@ -426,6 +426,51 @@ Edit `web/config.php`:
 - Adjustable time range (datetime pickers + preset buttons: 1h/6h/24h/7d)
 - PNG and CSV download per chart
 - Dark theme, responsive layout
+- **Control view** (`control.php`) for smart plugs, for users with `'control' => true`
+
+### Control view (smart plugs)
+
+The **Control** tab lets you add Zigbee smart plugs, switch them on/off and
+set **timers** (recurring on/off windows).
+
+- **Adding a plug** — click *Start pairing (60 s)* (opens the join window on
+  all sources), put the plug into pairing mode, and it appears under
+  *Add a plug*. Every device on the network with an On/Off **server** cluster
+  (`0x0006`) is offered; give it a name and click *Add*.
+- **Switching** — *On* / *Off* buttons per plug. The state is read back from
+  the plug (on attach, after every command and every 60 s); if the plug
+  reports its power draw and that metric is monitored, it is shown too.
+- **Timers** — each timer is a window `on → off` on selected weekdays, in the
+  **Raspberry Pi's local time** (check with `timedatectl`). A window may span
+  midnight (`22:00 → 06:00`); the weekdays refer to the day it starts.
+  A plug can have several timers; it is on while any of them is active.
+  - The scheduler is **edge-triggered**: it switches only when a window starts
+    or ends, so switching by hand is respected until the next edge.
+  - When you save or delete a timer, and when the daemon starts, the plug is
+    set to the state its timers say it should have right now.
+  - Unchecking a timer's checkbox pauses it; a plug without active timers is
+    never switched automatically.
+- **Remove** stops managing the plug and deletes its timers. The device stays
+  on the Zigbee network (use `zigbee remove-device` for that).
+
+How it works: the page reads plugs, timers and states from the SQLite DB
+(read-only) and sends every change to the daemon over its Unix socket
+(`data/daemon.sock`), so the daemon stays the only writer. Device UIDs never
+reach the browser. The socket is created with mode `0660`, so the web server
+user must be in the daemon's group (the installer does this for `www-data`):
+
+```bash
+sudo usermod -aG zigbee www-data
+sudo systemctl restart apache2   # or php8.x-fpm / nginx
+```
+
+Optional `web/config.php` key: `'socket' => '/opt/zigbee_local/data/daemon.sock'`
+(default: `daemon.sock` next to the database).
+
+New DB tables: `plugs` (managed plugs), `switch_state` (last known on/off),
+`schedules` (timers); `devices.switchable` marks devices with an On/Off cluster.
+The mock config (`config_mock.yaml`) contains two simulated plugs
+(`switch: true`) so the Control view can be tried without hardware.
 
 ## License
 

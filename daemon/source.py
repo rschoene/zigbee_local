@@ -41,12 +41,16 @@ class DeviceInfo:
     # metric name -> [cluster_id, attr_id]; lets the CLI resolve a metric name
     # to the (cluster, attr) pair needed for configure_reporting.
     metric_map: dict[str, list[int]] = field(default_factory=dict)
+    # True if the device can be switched on/off (On/Off server cluster 0x0006),
+    # e.g. a smart plug. None means "unknown / don't change the stored value".
+    switchable: bool | None = None
 
 
 ReadingHandler = Callable[[Reading], None]
 DeviceHandler = Callable[[DeviceInfo], None]
 DeviceLeftHandler = Callable[[str, str], None]  # (source_id, device_id)
 ConnectionLostHandler = Callable[[str, Exception | None], None]  # (source_id, exc)
+SwitchStateHandler = Callable[[str, str, bool], None]  # (source_id, device_id, is_on)
 
 
 class Source(abc.ABC):
@@ -58,6 +62,7 @@ class Source(abc.ABC):
         self._on_device: DeviceHandler | None = None
         self._on_device_left: DeviceLeftHandler | None = None
         self._on_connection_lost: ConnectionLostHandler | None = None
+        self._on_switch_state: SwitchStateHandler | None = None
 
     # -- handler registration (called by the service) ------------------- #
     def set_reading_handler(self, cb: ReadingHandler) -> None:
@@ -71,6 +76,9 @@ class Source(abc.ABC):
 
     def set_connection_lost_handler(self, cb: ConnectionLostHandler) -> None:
         self._on_connection_lost = cb
+
+    def set_switch_state_handler(self, cb: SwitchStateHandler) -> None:
+        self._on_switch_state = cb
 
     # -- helpers for subclasses ----------------------------------------- #
     def _emit_reading(
@@ -102,6 +110,7 @@ class Source(abc.ABC):
         name: str | None = None,
         metrics: list[str] | None = None,
         metric_map: dict[str, list[int]] | None = None,
+        switchable: bool | None = None,
     ) -> None:
         if self._on_device is None:
             return
@@ -112,6 +121,7 @@ class Source(abc.ABC):
                 name=name,
                 metrics=metrics or [],
                 metric_map=metric_map or {},
+                switchable=switchable,
             )
         )
 
@@ -124,6 +134,11 @@ class Source(abc.ABC):
         if self._on_connection_lost is None:
             return
         self._on_connection_lost(self.source_id, exc)
+
+    def _emit_switch_state(self, device_id: str, is_on: bool) -> None:
+        if self._on_switch_state is None:
+            return
+        self._on_switch_state(self.source_id, device_id, bool(is_on))
 
     # -- control --------------------------------------------------------- #
     async def permit_join(self, time_s: int = 60) -> None:
@@ -147,6 +162,16 @@ class Source(abc.ABC):
         raise NotImplementedError(
             f"Source {self.source_id!r} does not support configure_reporting"
         )
+
+    async def set_switch(self, device_id: str, on: bool) -> None:
+        """Switch a device (e.g. a smart plug) on or off. Raises on failure."""
+        raise NotImplementedError(
+            f"Source {self.source_id!r} does not support switching"
+        )
+
+    async def read_switch(self, device_id: str) -> bool | None:
+        """Read a device's current on/off state (None if unknown)."""
+        return None
 
     # -- lifecycle ------------------------------------------------------- #
     @abc.abstractmethod

@@ -5,9 +5,10 @@ if (!isset($_SESSION['user'])) {
     exit;
 }
 
-$config = require __DIR__ . '/config.php';
+require_once __DIR__ . '/lib.php';
+$config = load_config();
 $user = $_SESSION['user'];
-$metrics = $config['users'][$user]['metrics']; // key => display name
+$metrics = $config['users'][$user]['metrics'] ?? []; // key => display name
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -20,13 +21,7 @@ $metrics = $config['users'][$user]['metrics']; // key => display name
     <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
 </head>
 <body>
-<header>
-    <h1>Zigbee Monitor</h1>
-    <div class="header-right">
-        <span class="user-label"><?= htmlspecialchars($user) ?></span>
-        <a href="logout.php" class="btn btn-sm">Log out</a>
-    </div>
-</header>
+<?php render_header($config, $user, 'chart'); ?>
 
 <main>
     <div class="controls">

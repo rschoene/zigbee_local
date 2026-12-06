@@ -22,6 +22,12 @@ sources:
           - { name: humidity,    unit: "%",  base: 45.0, jitter: 1.5 }
       - id: power-plug-kitchen
         name: "Kitchen power plug"
+        switch: true             # simulated On/Off cluster (shows up in Control)
         metrics:
           - { name: power,   unit: "W", base: 120.0, jitter: 25.0 }
           - { name: energy,  unit: "kWh", base: 12.4, jitter: 0.01 }
+      - id: power-plug-garden
+        name: "Garden power plug"
+        switch: true
+        metrics:
+          - { name: power, unit: "W", base: 40.0, jitter: 5.0 }
