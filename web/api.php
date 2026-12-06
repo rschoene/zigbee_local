@@ -22,7 +22,7 @@ if (!isset($_SESSION['user'])) {
 $config = require __DIR__ . '/config.php';
 $user = $_SESSION['user'];
 $userConfig = $config['users'][$user];
-$allowedMetrics = $userConfig['metrics']; // key => display name
+$allowedMetrics = $userConfig['metrics'] ?? []; // key => display name
 
 // The client only ever sends an opaque index into the user's metric list,
 // never the real key (which contains the device UID + source id).

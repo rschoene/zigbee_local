@@ -60,6 +60,15 @@ _MEASUREMENT_ATTRIBUTES = {
     }),
 }
 
+# On/Off cluster: a device with it as an *input* (server) cluster can be
+# switched, e.g. a smart plug. (Remotes/wall switches have it as an *output*
+# cluster -- they send on/off commands rather than receive them.)
+_ON_OFF_CLUSTER = 0x0006
+_ON_OFF_ATTR = 0x0000
+
+# How long to wait for a mains-powered device to acknowledge a command.
+_SWITCH_TIMEOUT_S = 10.0
+
 # (cluster_id, attr_id) -> (divisor, unit)
 # ZCL uses fixed-point encoding for many measurement attributes.
 # divisor=1 means the raw value is already in the given unit.
@@ -263,6 +272,16 @@ class ZigpySource(Source):
         name_map = self._build_metric_name_map(device)
         n_eps = len(device.non_zdo_endpoints)
         n_clusters = 0
+        on_off = self._on_off_cluster(device)
+        if on_off is not None:
+            n_clusters += 1
+            try:
+                self._subscribe_on_off(device_id, on_off)
+            except Exception:  # pragma: no cover - defensive
+                log.debug("Could not attach on/off listener on %s", device_id, exc_info=True)
+            # Best effort: bind + configure reporting so physical button presses
+            # are reported, and read the current state once.
+            asyncio.ensure_future(self._setup_on_off(device_id, on_off))
         for ep in device.non_zdo_endpoints:
             for cluster in list(ep.in_clusters.values()) + list(ep.out_clusters.values()):
                 if cluster.cluster_id not in _MEASUREMENT_ATTRIBUTES:
@@ -288,7 +307,8 @@ class ZigpySource(Source):
             self.source_id, device_id, n_eps, n_clusters, len(metrics),
         )
         self._emit_device(
-            device_id, self._device_name(device), metrics, metric_map=metric_map
+            device_id, self._device_name(device), metrics, metric_map=metric_map,
+            switchable=on_off is not None,
         )
 
     def _build_metric_name_map(self, device) -> dict:
@@ -393,6 +413,84 @@ class ZigpySource(Source):
                 self._emit_reading(device_id, name, raw)
 
         cluster.on_event("attribute_report", _on_report)
+
+    # ------------------------------------------------------------------ #
+    # on/off (smart plugs)
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _on_off_cluster(device):
+        """Return the device's On/Off *server* cluster, or None."""
+        for ep in device.non_zdo_endpoints:
+            cluster = ep.in_clusters.get(_ON_OFF_CLUSTER)
+            if cluster is not None:
+                return cluster
+        return None
+
+    def _subscribe_on_off(self, device_id: str, cluster) -> None:
+        """Forward on/off attribute reports as switch-state updates."""
+
+        def _on_report(data):
+            if data.attribute_id != _ON_OFF_ATTR:
+                return
+            log.debug("[%s] on/off report %s -> %r", self.source_id, device_id, data.value)
+            self._emit_switch_state(device_id, bool(data.value))
+
+        cluster.on_event("attribute_report", _on_report)
+
+    async def _setup_on_off(self, device_id: str, cluster) -> None:
+        try:
+            await asyncio.wait_for(cluster.bind(), timeout=_SWITCH_TIMEOUT_S)
+            await asyncio.wait_for(
+                cluster.configure_reporting(_ON_OFF_ATTR, 0, 600, 1),
+                timeout=_SWITCH_TIMEOUT_S,
+            )
+        except Exception as e:
+            log.debug("[%s] on/off reporting setup failed for %s: %r", self.source_id, device_id, e)
+        try:
+            await self.read_switch(device_id)
+        except Exception as e:
+            log.debug("[%s] initial on/off read failed for %s: %r", self.source_id, device_id, e)
+
+    def _get_device(self, device_id: str):
+        if self._app is None:
+            raise RuntimeError("Source is not connected")
+        import zigpy.types as t
+
+        dev = self._app.devices.get(t.EUI64.convert(device_id))
+        if dev is None:
+            raise RuntimeError(f"Device {device_id} not found on the network")
+        return dev
+
+    async def set_switch(self, device_id: str, on: bool) -> None:
+        """Send an On or Off command to the device's On/Off cluster."""
+        cluster = self._on_off_cluster(self._get_device(device_id))
+        if cluster is None:
+            raise RuntimeError(f"Device {device_id} has no On/Off cluster")
+        coro = cluster.on() if on else cluster.off()
+        result = await asyncio.wait_for(coro, timeout=_SWITCH_TIMEOUT_S)
+        # Default_Response: (command_id, status); status 0 = SUCCESS.
+        status = getattr(result, "status", None)
+        if status is None and isinstance(result, (list, tuple)) and len(result) >= 2:
+            status = result[1]
+        if status is not None and int(status) != 0:
+            raise RuntimeError(f"device rejected {'on' if on else 'off'} command: {status}")
+        log.info("[%s] switched %s %s", self.source_id, device_id, "ON" if on else "OFF")
+        self._emit_switch_state(device_id, on)
+
+    async def read_switch(self, device_id: str) -> bool | None:
+        """Read the On/Off attribute from the device (not from cache)."""
+        cluster = self._on_off_cluster(self._get_device(device_id))
+        if cluster is None:
+            return None
+        success, _failure = await asyncio.wait_for(
+            cluster.read_attributes([_ON_OFF_ATTR], allow_cache=False),
+            timeout=_SWITCH_TIMEOUT_S,
+        )
+        if _ON_OFF_ATTR not in success:
+            return None
+        is_on = bool(success[_ON_OFF_ATTR])
+        self._emit_switch_state(device_id, is_on)
+        return is_on
 
     # ------------------------------------------------------------------ #
     # device identity helpers
@@ -534,6 +632,7 @@ class ZigpySource(Source):
                     device_id=self._device_id(dev),
                     name=self._device_name(dev),
                     metrics=metrics,
+                    switchable=self._on_off_cluster(dev) is not None,
                 )
             )
         return out

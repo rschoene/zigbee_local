@@ -75,6 +75,37 @@ CREATE TABLE IF NOT EXISTS reporting_config (
     updated_at   TEXT NOT NULL,
     PRIMARY KEY (source_id, device_id, cluster_id, attr_id)
 );
+
+-- Switchable devices (smart plugs) the user manages from the website.
+CREATE TABLE IF NOT EXISTS plugs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id  TEXT NOT NULL,
+    device_id  TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    added_at   TEXT NOT NULL,
+    UNIQUE (source_id, device_id)
+);
+
+-- Last known on/off state per device (written by the daemon).
+CREATE TABLE IF NOT EXISTS switch_state (
+    source_id  TEXT NOT NULL,
+    device_id  TEXT NOT NULL,
+    is_on      INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, device_id)
+);
+
+-- Recurring on/off windows for a plug, in the daemon's local time.
+-- days: bitmask, bit 0 = Monday ... bit 6 = Sunday (the day the window starts).
+CREATE TABLE IF NOT EXISTS schedules (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    plug_id    INTEGER NOT NULL REFERENCES plugs(id),
+    on_time    TEXT NOT NULL,   -- 'HH:MM'
+    off_time   TEXT NOT NULL,   -- 'HH:MM' (may be < on_time: window spans midnight)
+    days       INTEGER NOT NULL DEFAULT 127,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -110,6 +141,8 @@ class Database:
             self._conn.execute("ALTER TABLE devices ADD COLUMN left_at TEXT")
         if "metric_map" not in cols:
             self._conn.execute("ALTER TABLE devices ADD COLUMN metric_map TEXT")
+        if "switchable" not in cols:
+            self._conn.execute("ALTER TABLE devices ADD COLUMN switchable INTEGER")
 
         # Drop the obsolete value_text column from readings (SQLite >= 3.35).
         rcols = {r["name"] for r in self._conn.execute("PRAGMA table_info(readings)")}
@@ -182,23 +215,27 @@ class Database:
         name: str | None = None,
         metrics: list[str] | None = None,
         metric_map: dict[str, list[int]] | None = None,
+        switchable: bool | None = None,
     ) -> None:
         metrics_json = json.dumps(metrics) if metrics is not None else None
         metric_map_json = json.dumps(metric_map) if metric_map is not None else None
+        switchable_int = None if switchable is None else int(bool(switchable))
         now = _now()
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO devices(source_id, device_id, name, metrics, metric_map, first_seen, last_seen, left_at)
-                VALUES(?,?,?,?,?,?,?,NULL)
+                INSERT INTO devices(source_id, device_id, name, metrics, metric_map, switchable, first_seen, last_seen, left_at)
+                VALUES(?,?,?,?,?,?,?,?,NULL)
                 ON CONFLICT(source_id, device_id) DO UPDATE SET
                     name = COALESCE(excluded.name, devices.name),
                     metrics = COALESCE(excluded.metrics, devices.metrics),
                     metric_map = COALESCE(excluded.metric_map, devices.metric_map),
+                    switchable = COALESCE(excluded.switchable, devices.switchable),
                     last_seen = excluded.last_seen,
                     left_at = NULL
                 """,
-                (source_id, device_id, name, metrics_json, metric_map_json, now, now),
+                (source_id, device_id, name, metrics_json, metric_map_json,
+                 switchable_int, now, now),
             )
 
     def mark_device_left(self, source_id: str, device_id: str) -> None:
@@ -220,7 +257,7 @@ class Database:
         return row is not None
 
     def list_devices(self, source_id: str | None = None) -> list[dict[str, Any]]:
-        q = "SELECT source_id, device_id, name, metrics, metric_map, first_seen, last_seen, left_at FROM devices"
+        q = "SELECT source_id, device_id, name, metrics, metric_map, switchable, first_seen, last_seen, left_at FROM devices"
         args: list[Any] = []
         if source_id:
             q += " WHERE source_id = ?"
@@ -240,6 +277,7 @@ class Database:
                     "first_seen": r["first_seen"],
                     "last_seen": r["last_seen"],
                     "left_at": r["left_at"],
+                    "switchable": bool(r["switchable"]),
                 }
             )
         return out
@@ -459,3 +497,107 @@ class Database:
             (r["source_id"], r["device_id"], r["cluster_id"], r["attr_id"]): dict(r)
             for r in rows
         }
+
+    # ------------------------------------------------------------------ #
+    # plugs (switchable devices managed from the website)
+    # ------------------------------------------------------------------ #
+    def add_plug(self, source_id: str, device_id: str, name: str) -> int:
+        """Register a device as a managed plug; returns its plug id."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO plugs(source_id, device_id, name, added_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(source_id, device_id) DO UPDATE SET name = excluded.name",
+                (source_id, device_id, name, _now()),
+            )
+            row = self._conn.execute(
+                "SELECT id FROM plugs WHERE source_id=? AND device_id=?",
+                (source_id, device_id),
+            ).fetchone()
+        return int(row["id"])
+
+    def remove_plug(self, plug_id: int) -> None:
+        """Stop managing a plug (deletes its schedules; device stays on the network)."""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM schedules WHERE plug_id = ?", (plug_id,))
+            self._conn.execute("DELETE FROM plugs WHERE id = ?", (plug_id,))
+
+    def rename_plug(self, plug_id: int, name: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE plugs SET name = ? WHERE id = ?", (name, plug_id))
+
+    def get_plug(self, plug_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, source_id, device_id, name, added_at FROM plugs WHERE id = ?",
+                (plug_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_plugs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, source_id, device_id, name, added_at FROM plugs ORDER BY name, id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ #
+    # switch state
+    # ------------------------------------------------------------------ #
+    def set_switch_state(self, source_id: str, device_id: str, is_on: bool) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO switch_state(source_id, device_id, is_on, updated_at)
+                VALUES(?,?,?,?)
+                ON CONFLICT(source_id, device_id) DO UPDATE SET
+                    is_on = excluded.is_on,
+                    updated_at = excluded.updated_at
+                """,
+                (source_id, device_id, int(bool(is_on)), _now()),
+            )
+
+    # ------------------------------------------------------------------ #
+    # schedules
+    # ------------------------------------------------------------------ #
+    def add_schedule(
+        self, plug_id: int, on_time: str, off_time: str, days: int, enabled: bool = True
+    ) -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO schedules(plug_id, on_time, off_time, days, enabled, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (plug_id, on_time, off_time, days, int(bool(enabled)), _now()),
+            )
+        return int(cur.lastrowid)
+
+    def update_schedule(
+        self, schedule_id: int, on_time: str, off_time: str, days: int, enabled: bool
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE schedules SET on_time=?, off_time=?, days=?, enabled=? WHERE id=?",
+                (on_time, off_time, days, int(bool(enabled)), schedule_id),
+            )
+
+    def delete_schedule(self, schedule_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+
+    def get_schedule(self, schedule_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, plug_id, on_time, off_time, days, enabled FROM schedules WHERE id = ?",
+                (schedule_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_schedules(self, plug_id: int | None = None) -> list[dict[str, Any]]:
+        q = "SELECT id, plug_id, on_time, off_time, days, enabled FROM schedules"
+        args: list[Any] = []
+        if plug_id is not None:
+            q += " WHERE plug_id = ?"
+            args.append(plug_id)
+        q += " ORDER BY plug_id, on_time, id"
+        with self._lock:
+            rows = self._conn.execute(q, args).fetchall()
+        return [dict(r) for r in rows]

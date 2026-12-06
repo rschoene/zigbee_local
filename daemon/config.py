@@ -31,6 +31,7 @@ class MockDeviceSpec:
     id: str
     name: str | None = None
     metrics: list[MetricSpec] = field(default_factory=list)
+    switch: bool = False  # simulate an On/Off cluster (smart plug)
 
 
 @dataclass
@@ -59,6 +60,7 @@ def _parse_mock_devices(raw: list[dict] | None) -> list[MockDeviceSpec]:
                 id=str(d["id"]),
                 name=d.get("name"),
                 metrics=metrics,
+                switch=bool(d.get("switch", False)),
             )
         )
     return out

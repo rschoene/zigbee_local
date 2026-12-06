@@ -8,7 +8,9 @@ Responsibilities
     * readings     -> written to ``readings`` **only if** the
       ``(source, device, metric)`` is in the ``monitored`` registry.
 - Start all sources and block until a stop signal (SIGINT/SIGTERM).
-- Run a Unix socket command server for runtime control (e.g. permit join).
+- Run a Unix socket command server for runtime control (e.g. permit join,
+  switching plugs, editing plug schedules -- used by the CLI and the website).
+- Run the plug scheduler (on/off windows) and poll plug on/off state.
 
 The monitored set is re-read from the DB on a short interval so that changes
 made by the CLI (``add``/``remove``) take effect without restarting the daemon.
@@ -21,16 +23,30 @@ import json
 import logging
 import os
 import signal
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .config import Config, SourceConfig
 from .db import Database
+from . import schedule as sched
 from .mock_source import MockSource
 from .source import DeviceInfo, Reading, Source
 from .zigpy_source import ZigpySource
 
 log = logging.getLogger("zigbee_daemon")
+
+# Scheduler tick and plug-state poll intervals (seconds).
+SCHEDULER_TICK_S = 15.0
+SWITCH_POLL_S = 60.0
+# Delay after startup before the scheduler enforces the current schedule
+# (gives devices time to come back after the coordinator starts).
+SCHEDULER_STARTUP_DELAY_S = 20.0
+# A switch command is retried this many times (mains devices may miss one).
+SWITCH_ATTEMPTS = 3
+SWITCH_RETRY_DELAY_S = 5.0
+
+_MISSING = object()
 
 
 def build_source(cfg: SourceConfig) -> Source:
@@ -57,12 +73,15 @@ class Service:
         # Unix socket path for the command server (next to the DB file).
         db_dir = Path(config.database).parent
         self._socket_path = db_dir / "daemon.sock"
+        # plug_id -> desired state at the last scheduler tick (None = no schedule)
+        self._sched_prev: dict[int, bool | None] = {}
 
         for src in self.sources:
             src.set_device_handler(self._on_device)
             src.set_reading_handler(self._on_reading)
             src.set_device_left_handler(self._on_device_left)
             src.set_connection_lost_handler(self._on_connection_lost)
+            src.set_switch_state_handler(self._on_switch_state)
 
     # ------------------------------------------------------------------ #
     # handlers
@@ -72,7 +91,7 @@ class Service:
         was_left = self.db.device_was_left(info.source_id, info.device_id)
         self.db.upsert_device(
             info.source_id, info.device_id, info.name, info.metrics,
-            metric_map=info.metric_map,
+            metric_map=info.metric_map, switchable=info.switchable,
         )
         if was_left:
             log.info(
@@ -94,6 +113,9 @@ class Service:
     def _on_reading(self, r: Reading) -> None:
         if (r.source_id, r.device_id, r.metric) in self._monitored:
             self.db.insert_reading(r)
+
+    def _on_switch_state(self, source_id: str, device_id: str, is_on: bool) -> None:
+        self.db.set_switch_state(source_id, device_id, is_on)
 
     def _on_connection_lost(self, source_id: str, exc: Exception | None) -> None:
         # A source lost its hardware connection (e.g. dongle unplugged).
@@ -215,6 +237,185 @@ class Service:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     # ------------------------------------------------------------------ #
+    # plugs: switching, scheduler, state polling
+    # ------------------------------------------------------------------ #
+    def _source(self, source_id: str) -> Source | None:
+        return next((s for s in self.sources if s.source_id == source_id), None)
+
+    async def _sleep_or_stop(self, seconds: float) -> bool:
+        """Sleep; return True if the daemon is stopping."""
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    async def _switch_plug(self, plug: dict[str, Any], on: bool, attempts: int = 1) -> None:
+        """Switch a plug, retrying up to `attempts` times. Raises on failure."""
+        src = self._source(plug["source_id"])
+        if src is None:
+            raise RuntimeError(f"unknown source: {plug['source_id']}")
+        last: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                await src.set_switch(plug["device_id"], on)
+                return
+            except Exception as e:
+                last = e
+                if attempt < attempts:
+                    await asyncio.sleep(SWITCH_RETRY_DELAY_S)
+        raise RuntimeError(f"switching failed: {last!r}")
+
+    async def _scheduled_switch(self, plug: dict[str, Any], on: bool, reason: str) -> None:
+        log.info("[schedule] %s plug %r (%s)", "ON" if on else "OFF", plug["name"], reason)
+        try:
+            await self._switch_plug(plug, on, attempts=SWITCH_ATTEMPTS)
+        except Exception as e:
+            log.warning("[schedule] could not switch plug %r: %s", plug["name"], e)
+
+    def _enforce_plug_schedule(self, plug_id: int) -> None:
+        """Apply a plug's schedule right now (after the user changed it)."""
+        plug = self.db.get_plug(plug_id)
+        if plug is None:
+            self._sched_prev.pop(plug_id, None)
+            return
+        want = sched.desired_state(self.db.list_schedules(plug_id), datetime.now())
+        self._sched_prev[plug_id] = want
+        if want is not None:
+            asyncio.create_task(self._scheduled_switch(plug, want, "schedule changed"))
+
+    async def _scheduler(self) -> None:
+        """Switch plugs when one of their schedule windows starts or ends.
+
+        Edge-triggered: a command is only sent when the desired state changes
+        between two ticks, so manual switching is kept until the next edge.
+        On startup the current desired state is enforced once.
+        """
+        if await self._sleep_or_stop(SCHEDULER_STARTUP_DELAY_S):
+            return
+        first = True
+        while not self._stop.is_set():
+            now = datetime.now()
+            by_plug: dict[int, list[dict[str, Any]]] = {}
+            for s in self.db.list_schedules():
+                by_plug.setdefault(s["plug_id"], []).append(s)
+            plugs = self.db.list_plugs()
+            for plug in plugs:
+                pid = plug["id"]
+                try:
+                    want = sched.desired_state(by_plug.get(pid, []), now)
+                except ValueError as e:  # corrupt row; don't kill the loop
+                    log.warning("[schedule] bad schedule for plug %r: %s", plug["name"], e)
+                    continue
+                old = self._sched_prev.get(pid, _MISSING)
+                self._sched_prev[pid] = want
+                if want is None:
+                    continue
+                if first:
+                    asyncio.create_task(self._scheduled_switch(plug, want, "startup"))
+                elif old is not _MISSING and old != want:
+                    reason = "window started" if want else "window ended"
+                    asyncio.create_task(self._scheduled_switch(plug, want, reason))
+            known = {p["id"] for p in plugs}
+            for pid in list(self._sched_prev):
+                if pid not in known:
+                    del self._sched_prev[pid]
+            first = False
+            if await self._sleep_or_stop(SCHEDULER_TICK_S):
+                return
+
+    async def _poll_switch_state(self) -> None:
+        """Periodically read the on/off state of managed plugs.
+
+        Catches changes made with the plug's own button when the device does
+        not report them by itself.
+        """
+        while not await self._sleep_or_stop(SWITCH_POLL_S):
+            for plug in self.db.list_plugs():
+                src = self._source(plug["source_id"])
+                if src is None:
+                    continue
+                try:
+                    await src.read_switch(plug["device_id"])  # emits -> DB
+                except Exception as e:
+                    log.debug("could not read state of plug %r: %r", plug["name"], e)
+
+    async def _handle_plug_command(self, cmd: str, msg: dict[str, Any]) -> dict[str, Any]:
+        """Commands used by the website's Control view."""
+        if cmd == "switch":
+            plug = self.db.get_plug(int(msg.get("plug_id", 0)))
+            if plug is None:
+                return {"error": "unknown plug"}
+            on = bool(msg.get("on"))
+            await self._switch_plug(plug, on)
+            return {"ok": True, "message": f"{plug['name']} {'on' if on else 'off'}"}
+
+        if cmd == "plug_add":
+            source_id = str(msg.get("source_id", ""))
+            device_id = str(msg.get("device_id", ""))
+            name = str(msg.get("name", "")).strip()[:64]
+            if self._source(source_id) is None:
+                return {"error": f"unknown source: {source_id}"}
+            known = {d["device_id"]: d for d in self.db.list_devices(source_id)}
+            dev = known.get(device_id)
+            if dev is None or not dev["switchable"]:
+                return {"error": "device is not a switchable device"}
+            plug_id = self.db.add_plug(source_id, device_id, name or dev["name"] or "Plug")
+            return {"ok": True, "plug_id": plug_id}
+
+        if cmd == "plug_remove":
+            plug_id = int(msg.get("plug_id", 0))
+            self.db.remove_plug(plug_id)
+            self._sched_prev.pop(plug_id, None)
+            return {"ok": True}
+
+        if cmd == "plug_rename":
+            name = str(msg.get("name", "")).strip()[:64]
+            if not name:
+                return {"error": "name must not be empty"}
+            self.db.rename_plug(int(msg.get("plug_id", 0)), name)
+            return {"ok": True}
+
+        if cmd in ("schedule_add", "schedule_update"):
+            on_time = str(msg.get("on_time", ""))
+            off_time = str(msg.get("off_time", ""))
+            enabled = bool(msg.get("enabled", True))
+            try:
+                days = sched.validate(on_time, off_time, msg.get("days", sched.ALL_DAYS))
+            except ValueError as e:
+                return {"error": str(e)}
+            if cmd == "schedule_add":
+                plug_id = int(msg.get("plug_id", 0))
+                if self.db.get_plug(plug_id) is None:
+                    return {"error": "unknown plug"}
+                sid = self.db.add_schedule(plug_id, on_time, off_time, days, enabled)
+            else:
+                sid = int(msg.get("schedule_id", 0))
+                existing = self.db.get_schedule(sid)
+                if existing is None:
+                    return {"error": "unknown schedule"}
+                plug_id = existing["plug_id"]
+                self.db.update_schedule(sid, on_time, off_time, days, enabled)
+            self._enforce_plug_schedule(plug_id)
+            return {"ok": True, "schedule_id": sid}
+
+        if cmd == "schedule_delete":
+            sid = int(msg.get("schedule_id", 0))
+            existing = self.db.get_schedule(sid)
+            if existing is None:
+                return {"error": "unknown schedule"}
+            self.db.delete_schedule(sid)
+            self._enforce_plug_schedule(existing["plug_id"])
+            return {"ok": True}
+
+        return {"error": f"unknown command: {cmd}"}
+
+    _PLUG_COMMANDS = frozenset({
+        "switch", "plug_add", "plug_remove", "plug_rename",
+        "schedule_add", "schedule_update", "schedule_delete",
+    })
+
+    # ------------------------------------------------------------------ #
     # command server (Unix socket)
     # ------------------------------------------------------------------ #
     async def _command_server(self) -> None:
@@ -223,7 +424,15 @@ class Service:
         Protocol: one JSON object per line.
         Commands:
           {"cmd": "permit_join", "source_id": "dongle1", "time_s": 60}
+              (omit source_id to open the join window on every source)
           {"cmd": "status"}
+          {"cmd": "switch", "plug_id": 1, "on": true}
+          {"cmd": "plug_add", "source_id": ..., "device_id": ..., "name": ...}
+          {"cmd": "plug_remove" | "plug_rename", "plug_id": 1, ["name": ...]}
+          {"cmd": "schedule_add", "plug_id": 1, "on_time": "08:00",
+           "off_time": "20:00", "days": 127, "enabled": true}
+          {"cmd": "schedule_update", "schedule_id": 1, ...same fields...}
+          {"cmd": "schedule_delete", "schedule_id": 1}
         Response: one JSON object per line.
         """
         # Remove stale socket file
@@ -233,6 +442,11 @@ class Service:
             pass
 
         server = await asyncio.start_unix_server(self._handle_command, path=str(self._socket_path))
+        # Let members of the daemon's group (CLI users, the web server) connect.
+        try:
+            os.chmod(self._socket_path, 0o660)
+        except OSError:  # pragma: no cover - best effort
+            log.warning("Could not chmod %s", self._socket_path)
         log.info("Command server listening on %s", self._socket_path)
         async with server:
             await server.serve_forever()
@@ -250,7 +464,19 @@ class Service:
                     continue
 
                 cmd = msg.get("cmd")
-                if cmd == "permit_join":
+                if cmd == "permit_join" and not msg.get("source_id"):
+                    time_s = int(msg.get("time_s", 60))
+                    errors = []
+                    for src in self.sources:
+                        try:
+                            await src.permit_join(time_s)
+                        except Exception as e:
+                            errors.append(f"{src.source_id}: {e}")
+                    if errors:
+                        writer.write(json.dumps({"error": "; ".join(errors)}).encode() + b"\n")
+                    else:
+                        writer.write(json.dumps({"ok": True, "message": f"permit join {time_s}s on all sources"}).encode() + b"\n")
+                elif cmd == "permit_join":
                     source_id = msg.get("source_id")
                     time_s = int(msg.get("time_s", 60))
                     src = next((s for s in self.sources if s.source_id == source_id), None)
@@ -300,6 +526,13 @@ class Service:
                         except Exception as e:
                             log.exception("configure_reporting failed")
                             writer.write(json.dumps({"error": repr(e)}).encode() + b"\n")
+                elif cmd in self._PLUG_COMMANDS:
+                    try:
+                        resp = await self._handle_plug_command(cmd, msg)
+                    except Exception as e:
+                        log.warning("%s failed: %r", cmd, e)
+                        resp = {"error": str(e)}
+                    writer.write(json.dumps(resp).encode() + b"\n")
                 elif cmd == "status":
                     statuses = self.db.get_source_status()
                     writer.write(json.dumps({"ok": True, "sources": statuses}).encode() + b"\n")
@@ -351,12 +584,16 @@ class Service:
         refresh = asyncio.create_task(self._refresh_monitored())
         cmd_server = asyncio.create_task(self._command_server())
         reapply = asyncio.create_task(self._reapply_reporting_configs())
+        scheduler = asyncio.create_task(self._scheduler())
+        poll = asyncio.create_task(self._poll_switch_state())
         try:
             await self._stop.wait()
         finally:
             refresh.cancel()
             cmd_server.cancel()
             reapply.cancel()
+            scheduler.cancel()
+            poll.cancel()
             for src in self.sources:
                 try:
                     await src.stop()
