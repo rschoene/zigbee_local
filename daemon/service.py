@@ -75,6 +75,11 @@ class Service:
         self._socket_path = db_dir / "daemon.sock"
         # plug_id -> desired state at the last scheduler tick (None = no schedule)
         self._sched_prev: dict[int, bool | None] = {}
+        # plug_id -> in-flight scheduled switch (at most one per plug; a newer
+        # command for the plug cancels it so a retry can't undo the newer one)
+        self._switch_tasks: dict[int, asyncio.Task] = {}
+        # strong refs to fire-and-forget tasks (cancelled on shutdown)
+        self._bg_tasks: set[asyncio.Task] = set()
 
         for src in self.sources:
             src.set_device_handler(self._on_device)
@@ -98,7 +103,7 @@ class Service:
                 "[%s] device re-attached: %s — re-applying reporting configs",
                 info.source_id, info.device_id,
             )
-            asyncio.create_task(
+            self._spawn(
                 self._reapply_device_reporting(info.source_id, info.device_id)
             )
 
@@ -266,10 +271,38 @@ class Service:
                     await asyncio.sleep(SWITCH_RETRY_DELAY_S)
         raise RuntimeError(f"switching failed: {last!r}")
 
+    def _spawn(self, coro) -> asyncio.Task:
+        """Start a background task and keep a reference until it finishes."""
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _cancel_pending_switch(self, plug_id: int) -> None:
+        task = self._switch_tasks.pop(plug_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _start_scheduled_switch(self, plug: dict[str, Any], on: bool, reason: str) -> None:
+        """Switch a plug in the background, replacing any pending switch for it."""
+        pid = plug["id"]
+        self._cancel_pending_switch(pid)
+        task = self._spawn(self._scheduled_switch(plug, on, reason))
+        self._switch_tasks[pid] = task
+
+        def _done(t: asyncio.Task) -> None:
+            if self._switch_tasks.get(pid) is t:
+                del self._switch_tasks[pid]
+
+        task.add_done_callback(_done)
+
     async def _scheduled_switch(self, plug: dict[str, Any], on: bool, reason: str) -> None:
         log.info("[schedule] %s plug %r (%s)", "ON" if on else "OFF", plug["name"], reason)
         try:
             await self._switch_plug(plug, on, attempts=SWITCH_ATTEMPTS)
+        except asyncio.CancelledError:
+            log.info("[schedule] switch of plug %r superseded by a newer command", plug["name"])
+            raise
         except Exception as e:
             log.warning("[schedule] could not switch plug %r: %s", plug["name"], e)
 
@@ -282,7 +315,7 @@ class Service:
         want = sched.desired_state(self.db.list_schedules(plug_id), datetime.now())
         self._sched_prev[plug_id] = want
         if want is not None:
-            asyncio.create_task(self._scheduled_switch(plug, want, "schedule changed"))
+            self._start_scheduled_switch(plug, want, "schedule changed")
 
     async def _scheduler(self) -> None:
         """Switch plugs when one of their schedule windows starts or ends.
@@ -312,10 +345,10 @@ class Service:
                 if want is None:
                     continue
                 if first:
-                    asyncio.create_task(self._scheduled_switch(plug, want, "startup"))
+                    self._start_scheduled_switch(plug, want, "startup")
                 elif old is not _MISSING and old != want:
                     reason = "window started" if want else "window ended"
-                    asyncio.create_task(self._scheduled_switch(plug, want, reason))
+                    self._start_scheduled_switch(plug, want, reason)
             known = {p["id"] for p in plugs}
             for pid in list(self._sched_prev):
                 if pid not in known:
@@ -347,6 +380,8 @@ class Service:
             if plug is None:
                 return {"error": "unknown plug"}
             on = bool(msg.get("on"))
+            # A manual switch wins over a scheduled switch still retrying.
+            self._cancel_pending_switch(plug["id"])
             await self._switch_plug(plug, on)
             return {"ok": True, "message": f"{plug['name']} {'on' if on else 'off'}"}
 
@@ -367,6 +402,7 @@ class Service:
             plug_id = int(msg.get("plug_id", 0))
             self.db.remove_plug(plug_id)
             self._sched_prev.pop(plug_id, None)
+            self._cancel_pending_switch(plug_id)
             return {"ok": True}
 
         if cmd == "plug_rename":
@@ -594,6 +630,10 @@ class Service:
             reapply.cancel()
             scheduler.cancel()
             poll.cancel()
+            for task in list(self._bg_tasks):
+                task.cancel()
+            if self._bg_tasks:
+                await asyncio.gather(*self._bg_tasks, return_exceptions=True)
             for src in self.sources:
                 try:
                     await src.stop()

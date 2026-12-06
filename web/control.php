@@ -101,13 +101,16 @@ function nextEvent(schedules) {
     let best = null;
     for (const s of schedules) {
         if (!s.enabled) continue;
-        const dur = (minutes(s.off_time) - minutes(s.on_time) + 1440) % 1440;
+        const onM = minutes(s.on_time);
+        const dur = (minutes(s.off_time) - onM + 1440) % 1440;
         for (let d = -1; d <= 7; d++) {
             const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + d);
             const wd = (day.getDay() + 6) % 7;  // JS: 0 = Sunday -> 6
             if (!(s.days & (1 << wd))) continue;
-            const start = new Date(day.getTime() + minutes(s.on_time) * 60000);
-            const end = new Date(start.getTime() + dur * 60000);
+            // Wall-clock arithmetic (like the daemon), so DST days are right.
+            const y = day.getFullYear(), mo = day.getMonth(), dd = day.getDate();
+            const start = new Date(y, mo, dd, 0, onM);
+            const end = new Date(y, mo, dd, 0, onM + dur);
             for (const [t, on] of [[start, true], [end, false]]) {
                 if (t > now && (!best || t < best.t)) best = { t, on };
             }
@@ -202,13 +205,66 @@ function hasPendingEdits() {
     return document.querySelector('.schedule-row.dirty, .plug-card .rename-form, .candidate input:focus, .candidate input.touched') !== null;
 }
 
+// Unsaved input on the page: dirty timer rows, open rename forms, typed
+// candidate names. Captured before and restored after a full re-render.
+function captureEdits() {
+    const rows = [...document.querySelectorAll('.schedule-row.dirty')].map(row => ({
+        plug: row.dataset.plug, schedule: row.dataset.schedule, data: rowData(row),
+    }));
+    const renames = [...document.querySelectorAll('.rename-form')].map(f => ({
+        plug: f.closest('.plug-card').dataset.plug, value: f.querySelector('.f-rename').value,
+    }));
+    const names = [...document.querySelectorAll('.candidate .f-name.touched')].map(i => ({
+        token: i.closest('.candidate').dataset.token, value: i.value,
+    }));
+    return { rows, renames, names };
+}
+
+function setRowData(row, d) {
+    row.querySelector('.f-on').value = d.on_time;
+    row.querySelector('.f-off').value = d.off_time;
+    row.querySelector('.f-enabled').checked = d.enabled;
+    row.querySelectorAll('[data-day]').forEach(cb => { cb.checked = !!(d.days & (1 << Number(cb.dataset.day))); });
+    row.classList.add('dirty');
+}
+
+function restoreEdits(edits) {
+    for (const r of edits.rows) {
+        const card = document.querySelector(`.plug-card[data-plug="${r.plug}"]`);
+        if (!card) continue;  // plug was removed
+        let row = null;
+        if (r.schedule) {
+            row = card.querySelector(`.schedule-row[data-schedule="${r.schedule}"]`);
+            if (!row) continue;  // timer was deleted
+        } else {
+            card.querySelector('.schedule-list').insertAdjacentHTML('beforeend', scheduleRow(Number(r.plug), null));
+            row = card.querySelector('.schedule-list').lastElementChild;
+        }
+        setRowData(row, r.data);
+    }
+    for (const r of edits.renames) {
+        const card = document.querySelector(`.plug-card[data-plug="${r.plug}"]`);
+        if (!card) continue;
+        openRename(card);
+        card.querySelector('.f-rename').value = r.value;
+    }
+    for (const n of edits.names) {
+        const row = [...document.querySelectorAll('.candidate')].find(c => c.dataset.token === n.token);
+        if (!row) continue;
+        const input = row.querySelector('.f-name');
+        input.value = n.value;
+        input.classList.add('touched');
+    }
+}
+
 function render(force = false) {
     const key = JSON.stringify([
         state.plugs.map(p => [p.id, p.name, p.online, p.schedules]),
-        state.candidates.map(c => [c.idx, c.name]),
+        state.candidates.map(c => [c.token, c.name]),
     ]);
     if (force || (key !== structureKey && !hasPendingEdits())) {
         structureKey = key;
+        const edits = captureEdits();
         const plugsEl = document.getElementById('plugs');
         plugsEl.innerHTML = state.plugs.map(plugCard).join('');
         document.getElementById('no-plugs').hidden = state.plugs.length > 0;
@@ -216,7 +272,7 @@ function render(force = false) {
         const candEl = document.getElementById('candidates');
         candEl.innerHTML = state.candidates.length
             ? state.candidates.map(c => `
-                <div class="candidate" data-idx="${c.idx}">
+                <div class="candidate" data-token="${esc(c.token)}">
                     <div>
                         <div>${esc(c.name)}</div>
                         <div class="muted small">first seen ${esc(new Date(c.seen).toLocaleString())}</div>
@@ -225,6 +281,7 @@ function render(force = false) {
                     <button class="btn btn-sm btn-add-plug">Add</button>
                 </div>`).join('')
             : '<p class="muted">No new switchable devices found.</p>';
+        restoreEdits(edits);
     }
     state.plugs.forEach(updateLive);
 }
@@ -243,6 +300,17 @@ async function refresh(force = false) {
 }
 
 // ------------------------------------------------------------------ actions
+function openRename(card) {
+    const h = card.querySelector('.plug-name');
+    h.insertAdjacentHTML('afterend', `
+        <form class="rename-form">
+            <input type="text" class="f-rename" maxlength="64" value="${esc(h.textContent)}" required>
+            <button class="btn btn-sm" type="submit">Save</button>
+            <button class="btn btn-sm btn-ghost btn-cancel" type="button">Cancel</button>
+        </form>`);
+    h.hidden = true;
+}
+
 function rowData(row) {
     let days = 0;
     row.querySelectorAll('[data-day]').forEach(cb => { if (cb.checked) days |= 1 << Number(cb.dataset.day); });
@@ -302,15 +370,8 @@ document.addEventListener('click', async ev => {
             await refresh(true);
         });
     } else if (btn.matches('.btn-rename')) {
-        const h = card.querySelector('.plug-name');
         if (card.querySelector('.rename-form')) return;
-        h.insertAdjacentHTML('afterend', `
-            <form class="rename-form">
-                <input type="text" class="f-rename" maxlength="64" value="${esc(h.textContent)}" required>
-                <button class="btn btn-sm" type="submit">Save</button>
-                <button class="btn btn-sm btn-ghost btn-cancel" type="button">Cancel</button>
-            </form>`);
-        h.hidden = true;
+        openRename(card);
         card.querySelector('.f-rename').select();
     } else if (btn.matches('.btn-cancel')) {
         card.querySelector('.rename-form').remove();
@@ -329,9 +390,11 @@ document.addEventListener('click', async ev => {
         });
     } else if (btn.matches('.btn-add-plug')) {
         const row = btn.closest('.candidate');
-        const name = row.querySelector('.f-name').value.trim();
+        const input = row.querySelector('.f-name');
+        const name = input.value.trim();
         await withBusy(btn, async () => {
-            await api('add_plug', { candidate: Number(row.dataset.idx), name });
+            await api('add_plug', { candidate: row.dataset.token, name });
+            input.classList.remove('touched');
             await refresh(true);
         });
     } else if (btn.id === 'btn-pair') {

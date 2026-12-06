@@ -21,7 +21,11 @@ function open_db(array $config): PDO
     if (!file_exists($dbPath)) {
         throw new RuntimeException("database not found: $dbPath");
     }
-    $db = new PDO('sqlite:' . $dbPath);
+    // Truly read-only (PHP 8.1+): the daemon is the only writer, even though
+    // the web server user is in the daemon's group and could write the file.
+    $db = new PDO('sqlite:' . $dbPath, null, null, [
+        PDO::SQLITE_ATTR_OPEN_FLAGS => PDO::SQLITE_OPEN_READONLY,
+    ]);
     $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
     $db->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
     return $db;

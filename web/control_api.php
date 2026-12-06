@@ -3,7 +3,7 @@
  * JSON API for the Control view (smart plugs + schedules).
  *
  * GET  ?action=state
- *   -> { daemon: bool, plugs: [...], candidates: [{idx, name, seen}] }
+ *   -> { daemon: bool, plugs: [...], candidates: [{token, name, seen}] }
  *
  * POST (JSON body, must carry the session's CSRF token as "csrf"):
  *   {action: "switch",          plug, on}
@@ -18,7 +18,8 @@
  * Reads come straight from the SQLite DB (read-only); every change goes
  * through the daemon's Unix socket, so the daemon stays the only writer.
  * Device UIDs / source ids never reach the browser: plugs are referred to by
- * their plug id, not-yet-added devices by an index kept in the session.
+ * their plug id, not-yet-added devices by an opaque per-session token
+ * (HMAC of the device's ids) that the session maps back to the device.
  */
 
 session_start();
@@ -42,6 +43,41 @@ if (!user_can_control($config, $user)) {
     respond(['error' => 'forbidden'], 403);
 }
 $debug = $config['debug'] ?? false;
+
+/** Stable, opaque token for a candidate device (does not leak its ids). */
+function candidate_token(string $sourceId, string $deviceId): string
+{
+    if (empty($_SESSION['cand_key'])) {
+        $_SESSION['cand_key'] = bin2hex(random_bytes(16));
+    }
+    return substr(hash_hmac('sha256', "$sourceId|$deviceId", $_SESSION['cand_key']), 0, 24);
+}
+
+/**
+ * Daemon errors may name sources or devices. Only pass through messages known
+ * to be safe (validation errors); everything else gets a generic message.
+ */
+function safe_daemon_error(string $error, string $action): string
+{
+    $safe = [
+        'Daemon not reachable', 'Daemon did not answer in time', 'No answer from daemon',
+        'Invalid answer from daemon', 'invalid time', 'on and off time must differ',
+        'select at least one weekday', 'invalid days', 'name must not be empty',
+        'unknown plug', 'unknown schedule', 'device is not a switchable device',
+    ];
+    foreach ($safe as $prefix) {
+        if (str_starts_with($error, $prefix)) {
+            // "Daemon not reachable (path: ...)" carries details only in debug mode.
+            return preg_replace('/\b([0-9a-f]{2}:){7}[0-9a-f]{2}\b/i', 'device', $error);
+        }
+    }
+    $generic = [
+        'switch'      => 'Switching failed: the plug did not respond',
+        'permit_join' => 'Could not start pairing',
+        'add_plug'    => 'Could not add the plug',
+    ];
+    return $generic[$action] ?? 'The daemon could not carry out the request';
+}
 
 // Metrics that hold a plug's current power draw (first match wins).
 const POWER_METRICS = ['active_power', 'power', 'total_active_power'];
@@ -77,21 +113,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
             ];
         }
 
-        $in = implode(',', array_fill(0, count(POWER_METRICS), '?'));
-        $powerStmt = $db->prepare(
-            "SELECT m.metric, m.unit, r.value, r.ts
-             FROM metrics m JOIN readings r ON r.metric_id = m.id
-             WHERE m.source_id = ? AND m.device_id = ? AND m.metric IN ($in)
-             ORDER BY r.id DESC LIMIT 1"
+        // Two steps so each lookup uses the readings(metric_id, id) index
+        // instead of scanning a plug's whole reading history.
+        $metricStmt = $db->prepare(
+            "SELECT id, unit FROM metrics WHERE source_id = ? AND device_id = ? AND metric = ?"
+        );
+        $lastStmt = $db->prepare(
+            "SELECT value, ts FROM readings WHERE metric_id = ? ORDER BY id DESC LIMIT 1"
         );
 
         $outPlugs = [];
         foreach ($plugs as $p) {
             $power = null;
-            $powerStmt->execute(array_merge([$p['source_id'], $p['device_id']], POWER_METRICS));
-            $row = $powerStmt->fetch();
-            if ($row && $row['value'] !== null && time() - strtotime($row['ts']) <= POWER_MAX_AGE_S) {
-                $power = ['value' => (float)$row['value'], 'unit' => $row['unit'] ?? 'W'];
+            foreach (POWER_METRICS as $metric) {   // first metric with a fresh value wins
+                $metricStmt->execute([$p['source_id'], $p['device_id'], $metric]);
+                $m = $metricStmt->fetch();
+                if (!$m) {
+                    continue;
+                }
+                $lastStmt->execute([$m['id']]);
+                $row = $lastStmt->fetch();
+                if ($row && $row['value'] !== null && time() - strtotime($row['ts']) <= POWER_MAX_AGE_S) {
+                    $power = ['value' => (float)$row['value'], 'unit' => $m['unit'] ?? 'W'];
+                    break;
+                }
             }
             $outPlugs[] = [
                 'id'        => (int)$p['id'],
@@ -121,13 +166,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         respond(['error' => $debug ? "$msg: " . $e->getMessage() : $msg], 500);
     }
 
-    $_SESSION['plug_candidates'] = array_map(fn($c) => [$c['source_id'], $c['device_id']], $cands);
-    session_write_close();
-
+    // token => [source_id, device_id]. Only ever added to, so a token shown
+    // on the page stays valid even after the list has changed.
+    $map = $_SESSION['plug_candidates'] ?? [];
     $outCands = [];
-    foreach ($cands as $i => $c) {
-        $outCands[] = ['idx' => $i, 'name' => $c['name'] ?: 'Unknown device', 'seen' => $c['first_seen']];
+    foreach ($cands as $c) {
+        $token = candidate_token($c['source_id'], $c['device_id']);
+        $map[$token] = [$c['source_id'], $c['device_id']];
+        $outCands[] = ['token' => $token, 'name' => $c['name'] ?: 'Unknown device', 'seen' => $c['first_seen']];
     }
+    $_SESSION['plug_candidates'] = $map;
+    session_write_close();
 
     respond([
         'daemon'     => file_exists(daemon_socket_path($config)),
@@ -160,11 +209,11 @@ switch ($in['action'] ?? '') {
         $msg = ['cmd' => 'switch', 'plug_id' => (int)($in['plug'] ?? 0), 'on' => (bool)($in['on'] ?? false)];
         break;
     case 'add_plug':
-        $idx = (int)($in['candidate'] ?? -1);
-        if (!isset($candidates[$idx])) {
+        $token = (string)($in['candidate'] ?? '');
+        if (!isset($candidates[$token])) {
             respond(['error' => 'Device list is outdated, please reload'], 400);
         }
-        [$sourceId, $deviceId] = $candidates[$idx];
+        [$sourceId, $deviceId] = $candidates[$token];
         $msg = ['cmd' => 'plug_add', 'source_id' => $sourceId, 'device_id' => $deviceId,
                 'name' => trim((string)($in['name'] ?? ''))];
         break;
@@ -192,9 +241,7 @@ switch ($in['action'] ?? '') {
 
 $resp = daemon_command($config, $msg);
 if (isset($resp['error'])) {
-    // Errors may quote an IEEE address; keep device UIDs out of the browser.
-    $err = preg_replace('/\b([0-9a-f]{2}:){7}[0-9a-f]{2}\b/i', 'device', (string)$resp['error']);
-    respond(['error' => $err], 502);
+    respond(['error' => safe_daemon_error((string)$resp['error'], (string)$in['action'])], 502);
 }
 // Don't pass anything else from the daemon through (it may name devices).
 respond(['ok' => true]);

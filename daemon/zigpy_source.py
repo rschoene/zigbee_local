@@ -105,6 +105,7 @@ class ZigpySource(Source):
         self._reinit_task: asyncio.Task | None = None
         self._running = False
         self._attached: set[str] = set()  # device_ids with listeners already wired
+        self._bg_tasks: set[asyncio.Task] = set()  # on/off setup tasks
 
     # ------------------------------------------------------------------ #
     # lifecycle
@@ -160,6 +161,10 @@ class ZigpySource(Source):
     async def stop(self) -> None:
         self._running = False
         self._attached.clear()
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
         if self._reinit_task is not None:
             self._reinit_task.cancel()
             try:
@@ -281,7 +286,9 @@ class ZigpySource(Source):
                 log.debug("Could not attach on/off listener on %s", device_id, exc_info=True)
             # Best effort: bind + configure reporting so physical button presses
             # are reported, and read the current state once.
-            asyncio.ensure_future(self._setup_on_off(device_id, on_off))
+            task = asyncio.ensure_future(self._setup_on_off(device_id, on_off))
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         for ep in device.non_zdo_endpoints:
             for cluster in list(ep.in_clusters.values()) + list(ep.out_clusters.values()):
                 if cluster.cluster_id not in _MEASUREMENT_ATTRIBUTES:
@@ -308,7 +315,7 @@ class ZigpySource(Source):
         )
         self._emit_device(
             device_id, self._device_name(device), metrics, metric_map=metric_map,
-            switchable=on_off is not None,
+            switchable=self._switchable(device, on_off),
         )
 
     def _build_metric_name_map(self, device) -> dict:
@@ -425,6 +432,18 @@ class ZigpySource(Source):
             if cluster is not None:
                 return cluster
         return None
+
+    @staticmethod
+    def _switchable(device, on_off_cluster) -> bool | None:
+        """True/False once known; None while discovery is incomplete.
+
+        device_joined / device_init_failure can fire before the endpoints are
+        known. Reporting False then would overwrite a stored True (the DB only
+        keeps the old value for None), hiding a plug until init completes.
+        """
+        if on_off_cluster is not None:
+            return True
+        return False if getattr(device, "is_initialized", False) else None
 
     def _subscribe_on_off(self, device_id: str, cluster) -> None:
         """Forward on/off attribute reports as switch-state updates."""
@@ -632,7 +651,7 @@ class ZigpySource(Source):
                     device_id=self._device_id(dev),
                     name=self._device_name(dev),
                     metrics=metrics,
-                    switchable=self._on_off_cluster(dev) is not None,
+                    switchable=self._switchable(dev, self._on_off_cluster(dev)),
                 )
             )
         return out
